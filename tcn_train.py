@@ -12,7 +12,8 @@ def train():
     train_loader = DataLoader(dataset, batch_size=128, shuffle=True, num_workers=4)
 
     # 模型
-    model = TCN_STIC_CCS(seq_len=10, static_dim=6).to(device)
+    model = TCN_STIC_CCS(seq_len=10, hidden_dim=16,
+            head_dim1=32, head_dim2=16, dropout=0.2, static_dim=6).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
     criterion = nn.MSELoss()
 

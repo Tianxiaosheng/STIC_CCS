@@ -56,15 +56,15 @@ if __name__ == "__main__":
     # 自车：初始速度 6.0 m/s，加速度 0.2 m/s²，速度逐渐增大
     dt = 0.1  # 时间步长（秒）
     seq_len = 10  # TCN模型使用的序列长度
-    obs_speed_seq1 = [3.0 - 0.2 * i * dt for i in range(seq_len)]  # 从3.0逐渐减小
-    ego_speed_seq1 = [6.0 + 0.2 * i * dt for i in range(seq_len)]  # 从6.0逐渐增大
-    ego_acc_mean1 = 0.2  # 自车平均加速度
-    ccs1 = infer(
+    obs_speed_seq1 = [2.0 - 0.0 * i * dt for i in range(seq_len)]  # 从3.0逐渐减小
+    ego_speed_seq1 = [6.0 + 0.0 * i * dt for i in range(seq_len)]  # 从6.0逐渐增大
+    ego_acc_mean1 = 0.0  # 自车平均加速度
+    ccs1 = infer( 
         obs_speed_seq=obs_speed_seq1,
         ego_speed_seq=ego_speed_seq1,
         ego_acc_mean=ego_acc_mean1,
-        obs_dist_cp=8.0,
-        ego_dist_cp=10.0,
+        obs_dist_cp=10.0,
+        ego_dist_cp=4.0,
         agent_type=0  # car
     )
     print(f"场景1 - 正常场景（障碍物减速让行）: CCS = {ccs1:.3f}")
@@ -76,8 +76,8 @@ if __name__ == "__main__":
     # 障碍物：初始速度 8.0 m/s，加速度 0.3 m/s²，速度逐渐增大
     # 自车：初始速度 7.0 m/s，加速度 0.25 m/s²，速度逐渐增大
     obs_speed_seq2 = [8.0 + 0.3 * i * dt for i in range(seq_len)]  # 从8.0逐渐增大
-    ego_speed_seq2 = [7.0 + 0.25 * i * dt for i in range(seq_len)]  # 从7.0逐渐增大
-    ego_acc_mean2 = 0.25  # 自车平均加速度
+    ego_speed_seq2 = [6.0 + 0.3 * i * dt for i in range(seq_len)]  # 从7.0逐渐增大
+    ego_acc_mean2 = 0.3  # 自车平均加速度
     ccs2 = infer(
         obs_speed_seq=obs_speed_seq2,
         ego_speed_seq=ego_speed_seq2,
@@ -94,15 +94,15 @@ if __name__ == "__main__":
     # 场景3: 低风险场景（远距离，障碍物急减速）
     # 障碍物：初始速度 4.0 m/s，加速度 -1.0 m/s²，速度急减
     # 自车：初始速度 5.0 m/s，加速度 0.15 m/s²，速度逐渐增大
-    obs_speed_seq3 = [max(0.1, 4.0 - 1.0 * i * dt) for i in range(seq_len)]  # 从4.0急减
+    obs_speed_seq3 = [max(0.1, 4.0 - 1.2 * i * dt) for i in range(seq_len)]  # 从4.0急减
     ego_speed_seq3 = [5.0 + 0.15 * i * dt for i in range(seq_len)]  # 从5.0逐渐增大
     ego_acc_mean3 = 0.15  # 自车平均加速度
     ccs3 = infer(
         obs_speed_seq=obs_speed_seq3,
         ego_speed_seq=ego_speed_seq3,
         ego_acc_mean=ego_acc_mean3,
-        obs_dist_cp=20.0,             # 远距离
-        ego_dist_cp=15.0,
+        obs_dist_cp=25.0,             # 远距离
+        ego_dist_cp=10.0,
         agent_type=0  # car
     )
     print(f"\n场景3 - 低风险场景（远距离，障碍物急减速）: CCS = {ccs3:.3f}")

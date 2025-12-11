@@ -2,35 +2,35 @@ import torch
 import torch.nn as nn
 
 class TCN_STIC_CCS(nn.Module):
-    def __init__(self, seq_len=10, hidden_dim=32, static_dim=6):
+    def __init__(self, seq_len=10, hidden_dim=16, head_dim1 = 32, head_dim2 = 16, dropout=0.2, static_dim=6):
         super().__init__()
         self.seq_len = seq_len
         self.hidden_dim = hidden_dim
 
         # 障碍物速度编码器
         self.obs_encoder = nn.Sequential(
-            nn.Conv1d(1, 16, kernel_size=3, padding=1),
+            nn.Conv1d(1, hidden_dim, kernel_size=3, padding=1),
             nn.ReLU(),
-            nn.AdaptiveAvgPool1d(1), # [B, 16, 1]
+            nn.AdaptiveAvgPool1d(1), # [B, hidden_dim, 1]
             nn.Flatten()
         )
 
         # 自车速度编码器
         self.ego_speed_encoder = nn.Sequential(
-            nn.Conv1d(1, 16, kernel_size=3, padding=1),
+            nn.Conv1d(1, hidden_dim, kernel_size=3, padding=1),
             nn.ReLU(),
             nn.AdaptiveAvgPool1d(1),
             nn.Flatten()
         )
 
-        fusion_dim = 16 + 16 + 1 + static_dim
+        fusion_dim = hidden_dim + hidden_dim + 1 + static_dim
         self.head = nn.Sequential(
-            nn.Linear(fusion_dim, 64),
+            nn.Linear(fusion_dim, head_dim1),
             nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(64, 32),
+            nn.Dropout(dropout),
+            nn.Linear(head_dim1, head_dim2),
             nn.ReLU(),
-            nn.Linear(32, 1),
+            nn.Linear(head_dim2, 1),
             nn.Sigmoid()
         )
 

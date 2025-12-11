@@ -105,18 +105,13 @@ def evaluate_model(model, test_loader, device):
 
 def create_model_with_params(hidden_dim=32, head_dim1=64, head_dim2=32, dropout=0.3, device='cpu'):
     """创建具有指定超参数的模型"""
-    model = TCN_STIC_CCS(seq_len=10, hidden_dim=hidden_dim, static_dim=6).to(device)
-
-    # 重新构建head层以支持不同的维度
-    fusion_dim = 16 + 16 + 1 + 6
-    model.head = nn.Sequential(
-        nn.Linear(fusion_dim, head_dim1),
-        nn.ReLU(),
-        nn.Dropout(dropout),
-        nn.Linear(head_dim1, head_dim2),
-        nn.ReLU(),
-        nn.Linear(head_dim2, 1),
-        nn.Sigmoid()
+    model = TCN_STIC_CCS(
+        seq_len=10, 
+        hidden_dim=hidden_dim, 
+        head_dim1=head_dim1,
+        head_dim2=head_dim2,
+        dropout=dropout,
+        static_dim=6
     ).to(device)
 
     return model
