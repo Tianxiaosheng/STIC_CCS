@@ -10,7 +10,9 @@ import pickle
 from tqdm import tqdm
 import sys
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from utils import compute_conflict_point, dist_to_point, estimate_ttc
+from utils import (compute_conflict_point, dist_to_point, estimate_ttc,
+                    has_interaction, compute_conflict_point_with_prediction,
+                    find_interaction_start_time, compute_yielding_label_from_full_interaction)
 
 tf.get_logger().setLevel('ERROR')
 
@@ -65,6 +67,10 @@ def extract_intersection_scenarios(tfrecord_path, output_dir, history_sec=1.0, f
     T = int(history_sec * freq)
     dataset = tf.data.TFRecordDataset(tfrecord_path, compression_type='')
     samples = []
+    # 统计信息
+    total_tracks = 0
+    filtered_no_interaction = 0
+    filtered_insufficient_data = 0
     for data in tqdm(dataset.take(500)):
         scenario = Scenario()
         # ParseFromString 需要 bytes 类型
@@ -75,6 +81,7 @@ def extract_intersection_scenarios(tfrecord_path, output_dir, history_sec=1.0, f
         for track in scenario.tracks:
             if track.id == sdc.id:
                 continue
+            total_tracks += 1
             # 获取 track 的类型
             track_type = track.object_type
 
@@ -106,12 +113,64 @@ def extract_intersection_scenarios(tfrecord_path, output_dir, history_sec=1.0, f
                 except (AttributeError, IndexError, TypeError):
                     continue
             valid_steps = np.array(valid_steps)
-            if len(valid_steps) < T + 5:
+            # 需要足够的数据来找到交互开始时间和完整交互轨迹
+            min_required_steps = max(T + 5, int(3.0 * freq))  # 至少3秒的数据
+            if len(valid_steps) < min_required_steps:
+                filtered_insufficient_data += 1
                 continue
-            hist_idx = valid_steps[-(T+5):-5]
-            future_idx = valid_steps[-5:]
-
-            # 提取速度序列
+            
+            # 提取完整的轨迹数据（用于找到交互开始时间）
+            full_ego_traj = np.array([[sdc.states[i].center_x, sdc.states[i].center_y] 
+                                      for i in valid_steps])
+            full_obs_traj = np.array([[track.states[i].center_x, track.states[i].center_y] 
+                                      for i in valid_steps])
+            full_ego_velocities = np.array([[sdc.states[i].velocity_x, sdc.states[i].velocity_y] 
+                                           for i in valid_steps])
+            full_obs_velocities = np.array([[track.states[i].velocity_x, track.states[i].velocity_y] 
+                                           for i in valid_steps])
+            
+            # 首先检查是否有交互（使用完整轨迹的前一部分进行初步检测）
+            # 使用前2/3的数据进行初步交互检测
+            check_len = len(valid_steps) * 2 // 3
+            check_ego_traj = full_ego_traj[:check_len]
+            check_obs_traj = full_obs_traj[:check_len]
+            check_ego_velocities = full_ego_velocities[:check_len]
+            check_obs_velocities = full_obs_velocities[:check_len]
+            
+            interaction, reason = has_interaction(
+                check_ego_traj, check_obs_traj, check_ego_velocities, check_obs_velocities,
+                min_distance=30.0, max_distance=150.0, min_closest_dist=15.0, time_horizon=5.0
+            )
+            
+            # 如果没有交互，跳过这个障碍物
+            if not interaction:
+                filtered_no_interaction += 1
+                continue
+            
+            # 找到交互开始的时间点（动态选择最佳起始时间）
+            interaction_start_idx, interaction_end_idx = find_interaction_start_time(
+                full_ego_traj, full_obs_traj, full_ego_velocities, full_obs_velocities,
+                min_history_sec=history_sec, freq=freq
+            )
+            
+            # 确保有足够的历史数据（从交互开始时间往前取history_sec秒）
+            if interaction_start_idx < T:
+                # 如果交互开始时间太早，使用默认的倒数T+5帧
+                hist_start_idx = max(0, len(valid_steps) - (T + 5))
+                hist_end_idx = len(valid_steps) - 5
+                interaction_start_idx = hist_start_idx
+            else:
+                # 从交互开始时间往前取T帧作为历史数据
+                hist_start_idx = max(0, interaction_start_idx - T)
+                hist_end_idx = interaction_start_idx
+            
+            # 提取用于模型输入的历史数据（从交互开始时间往前取history_sec秒）
+            hist_idx = valid_steps[hist_start_idx:hist_end_idx]
+            if len(hist_idx) < T:
+                # 如果历史数据不足，使用最后T帧
+                hist_idx = valid_steps[-(T+5):-5]
+            
+            # 提取历史速度序列（用于模型输入）
             obs_speed = []
             ego_speed = []
             for i in hist_idx:
@@ -119,119 +178,61 @@ def extract_intersection_scenarios(tfrecord_path, output_dir, history_sec=1.0, f
                 ego_v = np.hypot(sdc.states[i].velocity_x, sdc.states[i].velocity_y)
                 obs_speed.append(obs_v)
                 ego_speed.append(ego_v)
-
-            # 计算自车加速度序列（仅用于计算均值和标签生成，不保存序列）
+            
+            # 确保速度序列长度为T
+            if len(obs_speed) > T:
+                obs_speed = obs_speed[-T:]
+                ego_speed = ego_speed[-T:]
+            elif len(obs_speed) < T:
+                # 如果不足，用第一个值填充
+                while len(obs_speed) < T:
+                    obs_speed.insert(0, obs_speed[0] if len(obs_speed) > 0 else 0.0)
+                    ego_speed.insert(0, ego_speed[0] if len(ego_speed) > 0 else 0.0)
+            
+            # 计算自车加速度序列（用于特征）
             ego_accel = []
             for i in range(1, len(ego_speed)-1):
                 a = (ego_speed[i+1] - ego_speed[i-1]) / 2.0
                 ego_accel.append(a)
-
+            
             if len(ego_accel) > 0:
                 ego_accel = [ego_accel[0]] + ego_accel + [ego_accel[-1]]
             else:
-                # 如果速度序列太短，使用零加速度
                 ego_accel = [0.0] * len(ego_speed)
-
-            # 计算障碍物加速度序列（仅用于标签生成，不保存序列）
-            obs_accel = []
-            for i in range(1, len(obs_speed)-1):
-                a = (obs_speed[i+1] - obs_speed[i-1]) / 2.0
-                obs_accel.append(a)
-
-            if len(obs_accel) > 0:
-                obs_accel = [obs_accel[0]] + obs_accel + [obs_accel[-1]]
-            else:
-                # 如果速度序列太短，使用零加速度
-                obs_accel = [0.0] * len(obs_speed)
-
+            
+            # 提取历史轨迹（用于计算冲突点）
             ego_traj = np.array([[sdc.states[i].center_x, sdc.states[i].center_y] for i in hist_idx])
             obs_traj = np.array([[track.states[i].center_x, track.states[i].center_y] for i in hist_idx])
-            cp = compute_conflict_point(ego_traj, obs_traj, None)
-
+            
+            # 提取速度向量序列（用于计算冲突点）
+            ego_velocities = np.array([[sdc.states[i].velocity_x, sdc.states[i].velocity_y] for i in hist_idx])
+            obs_velocities = np.array([[track.states[i].velocity_x, track.states[i].velocity_y] for i in hist_idx])
+            
+            # 使用改进的冲突点计算（考虑预测的潜在冲突点）
+            cp, is_predicted = compute_conflict_point_with_prediction(
+                ego_traj, obs_traj, ego_velocities, obs_velocities,
+                road_graph=None, prediction_horizon=3.0
+            )
+            
+            # 计算到冲突点的距离（使用历史轨迹的最后时刻）
             obs_dist_cp = dist_to_point(obs_traj, cp)
             ego_dist_cp = dist_to_point(ego_traj, cp)
-
-            # 提取未来速度序列用于判断让行行为
-            future_obs_speed = [
-                np.hypot(track.states[i].velocity_x, track.states[i].velocity_y)
-                for i in future_idx
-            ]
-            future_ego_speed = [
-                np.hypot(sdc.states[i].velocity_x, sdc.states[i].velocity_y)
-                for i in future_idx
-            ]
-
-            # 计算当前速度（历史序列的最后时刻）
-            current_obs_speed = obs_speed[-1]
-            current_ego_speed = ego_speed[-1]
-            final_obs_speed = np.mean(future_obs_speed[-2:])
-            final_ego_speed = np.mean(future_ego_speed[-2:])
-
-            # 计算平均加速度（历史序列）
-            avg_obs_accel = np.mean(obs_accel)
-            avg_ego_accel = np.mean(ego_accel)
-
-            # 计算到达冲突点的时间（TTC - Time To Collision）
-            # 使用当前速度估算，如果速度太小则使用一个最小值避免除零
-            eps = 0.1  # 最小速度阈值，避免除零
-            t_obs = obs_dist_cp / max(current_obs_speed, eps)
-            t_ego = ego_dist_cp / max(current_ego_speed, eps)
-
-            # 判断障碍物是否让行自车先过
-            # 让行的标准：
-            # 1. 障碍物减速（负加速度）或停止
-            # 2. 障碍物到达冲突点的时间晚于自车（t_obs > t_ego）
-            # 3. 障碍物速度明显降低（final_speed < initial_speed * 0.7）
-
-            obs_yielding = False
-            obs_stopped = False
-
-            # 判断障碍物是否停止
-            if final_obs_speed < 0.5:
-                obs_stopped = True
-                obs_yielding = True  # 停止视为让行
-            # 判断障碍物是否减速让行
-            # 放宽速度降低阈值：从0.7改为0.85，更容易识别减速让行
-            elif (avg_obs_accel < -0.1 and  # 明显的负加速度
-                  final_obs_speed < current_obs_speed * 0.85 and  # 速度降低（放宽阈值）
-                  t_obs > t_ego * 1.1):  # 障碍物到达时间晚于自车（至少10%，放宽阈值）
-                obs_yielding = True
-
-            # 根据让行行为设置标签
-            # CCS含义：CCS高 = 对方让行（配合度高），CCS低 = 对方不让行（冲突风险高）
-            if obs_stopped:
-                # 障碍物停止：可能是已经发生冲突或紧急让行
-                # 如果自车已经通过或即将通过，视为让行成功（高CCS）
-                # 如果自车还未通过，视为低CCS（未让行）
-                if t_ego < t_obs * 0.8:  # 自车先通过
-                    label = 0.8  # 让行成功，高CCS（配合度高）
-                else:
-                    label = 0.1  # 障碍物停止但自车还未通过，低CCS（未让行）
-            elif obs_yielding:
-                # 障碍物让行：根据让行程度设置标签（高CCS）
-                if t_ego < t_obs * 0.9:  # 自车明显先通过
-                    label = 0.95  # 让行成功，高CCS（配合度很高）
-                elif t_ego < t_obs:  # 自车先通过但差距不大
-                    label = 0.7  # 让行成功但时间较紧，较高CCS
-                else:
-                    label = 0.4  # 障碍物减速但自车还未先通过，中等CCS
-            else:
-                # 障碍物不让行：根据相对到达时间和加速度设置标签（低CCS）
-                # 优先考虑加速度：如果障碍物加速，即使自车先通过，也应该给低CCS
-                if avg_obs_accel > 0.1:  # 障碍物加速
-                    if t_ego < t_obs:  # 自车先通过
-                        label = 0.2  # 障碍物加速但自车先通过，低CCS（加速不让行）
-                    else:
-                        label = 0.05  # 障碍物加速且先通过，极低CCS（极不让行）
-                elif t_ego < t_obs * 0.7:  # 自车明显先通过（即使障碍物不让行）
-                    label = 0.6  # 自车先通过，中等CCS（不让行但自车先过）
-                elif t_ego < t_obs:  # 自车先通过但差距不大
-                    label = 0.3  # 竞争通过，低CCS（不让行）
-                else:
-                    # 障碍物先通过或同时到达
-                    label = 0.15  # 障碍物不让行且先通过，低CCS（不让行）
-
-            # 计算自车加速度均值
+            
+            # 基于完整交互轨迹判断让行行为并生成标签
+            # 使用从交互开始到交互结束的完整轨迹
+            interaction_ego_traj = full_ego_traj[interaction_start_idx:interaction_end_idx]
+            interaction_obs_traj = full_obs_traj[interaction_start_idx:interaction_end_idx]
+            interaction_ego_velocities = full_ego_velocities[interaction_start_idx:interaction_end_idx]
+            interaction_obs_velocities = full_obs_velocities[interaction_start_idx:interaction_end_idx]
+            
+            # 使用完整交互轨迹生成标签
+            label, yielding_info = compute_yielding_label_from_full_interaction(
+                interaction_ego_traj, interaction_obs_traj,
+                interaction_ego_velocities, interaction_obs_velocities,
+                cp, 0, len(interaction_ego_traj)  # 相对索引，从0开始
+            )
+            
+            # 计算自车加速度均值（用于特征）
             ego_acc_mean = np.mean(ego_accel) if len(ego_accel) > 0 else 0.0
             
             sample = {
@@ -260,7 +261,15 @@ def extract_intersection_scenarios(tfrecord_path, output_dir, history_sec=1.0, f
     with open(output_path, 'wb') as f:
         pickle.dump(samples, f)
 
+    # 打印统计信息
     print(f"  保存到: {output_path} (样本数: {len(samples)})")
+    print(f"  统计信息:")
+    print(f"    - 总tracks数: {total_tracks}")
+    print(f"    - 数据不足被过滤: {filtered_insufficient_data}")
+    print(f"    - 无交互被过滤: {filtered_no_interaction}")
+    print(f"    - 有效交互样本: {len(samples)}")
+    if total_tracks > 0:
+        print(f"    - 交互样本比例: {len(samples)/total_tracks*100:.1f}%")
 
 
 if __name__ == '__main__':
